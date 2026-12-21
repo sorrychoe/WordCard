@@ -13,6 +13,9 @@ class Project:
     cards: list[Card] = field(default_factory=list)
     caption: str = ""
     publications: list[dict] = field(default_factory=list)
+    sermon_filename: str = ""
+    sermon_text: str = ""
+    summary_model: str = ""
 
 
 def save_project(path: Path, project: Project):
@@ -42,6 +45,9 @@ def load_project(path: Path) -> Project:
         records = data.get("publications", [])
         if not isinstance(records, list) or any(not isinstance(r, dict) for r in records):
             raise ValueError
-        return Project(data["source"], data["template"], data["ratio"], cards, data["caption"], records)
+        extra = {name: data.get(name, "") for name in ("sermon_filename", "sermon_text", "summary_model")}
+        if any(not isinstance(value, str) for value in extra.values()) or len(extra["sermon_text"]) > 100000:
+            raise ValueError
+        return Project(data["source"], data["template"], data["ratio"], cards, data["caption"], records, **extra)
     except (ValueError, TypeError, KeyError, AttributeError):
         raise ValueError("작업 파일 형식이 올바르지 않습니다. 다른 .wordcard 파일을 선택해 주세요.") from None
