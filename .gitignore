@@ -10,6 +10,7 @@ dist/
 output/
 .env
 .env.*
+!.env.example
 *.log
 settings.json
 publication.json

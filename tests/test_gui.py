@@ -42,6 +42,119 @@ class GuiTests(unittest.TestCase):
                 window.close()
                 application.processEvents()
 
+    def test_hwp_summary_and_png_flow(self):
+        """HWP 선택부터 모의 요약·카드 생성·오프라인 PNG 저장까지 연결을 검증한다."""
+        import time
+        from PIL import Image
+        from PySide6.QtWidgets import QApplication
+        from wordcard.ui.main_window import MainWindow
+        from wordcard.ui.summary_dialog import SummaryDialog
+        from wordcard.project import load_project
+        from test_sermon import compound_hwp, record, response, SUMMARY
+        application = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            hwp = base / '설교.hwp'
+            compound_hwp(hwp, record('감사하는 삶') + record('자체 작성한 설교 전문입니다.'))
+            with patch('wordcard.settings.data_dir', return_value=base), patch('wordcard.ui.main_window.data_dir', return_value=base):
+                window = MainWindow()
+                application.processEvents()
+                dialog = SummaryDialog(window)
+                def finish():
+                    """실제 작업자 신호를 처리하며 정해진 시간 안에 종료됐는지 확인한다."""
+                    deadline = time.monotonic() + 5
+                    while dialog.worker.isRunning() and time.monotonic() < deadline:
+                        application.processEvents()
+                        time.sleep(.001)
+                    dialog.worker.wait(1000)
+                    application.processEvents()
+                    self.assertFalse(dialog.worker.isRunning())
+                with patch('wordcard.ui.summary_dialog.QFileDialog.getOpenFileName', return_value=(str(hwp), '')):
+                    dialog.choose_file()
+                    finish()
+                self.assertIn('자체 작성한 설교 전문', dialog.sermon.toPlainText())
+                self.assertEqual(dialog.filename, '설교.hwp')
+                with patch('wordcard.ui.summary_dialog.openai_config', return_value=('test-only', 'test-model')), patch('wordcard.ui.summary_dialog.ask', return_value=True), patch('wordcard.summarizer.build_opener') as opener:
+                    opener.return_value.open.return_value = response()
+                    dialog.start_summary()
+                    self.assertFalse(dialog.submit.isEnabled())
+                    finish()
+                self.assertEqual(dialog.summary, SUMMARY)
+                self.assertEqual(dialog.result(), 1)
+                window.apply_summary(dialog.summary, dialog.sermon.toPlainText(), dialog.filename, dialog.model)
+                self.assertEqual(len(window.images), 3)
+                self.assertEqual(window.source.toPlainText(), SUMMARY)
+                self.assertFalse(window.settings.ig_id)
+                with patch('wordcard.ui.main_window.QFileDialog.getExistingDirectory', return_value=str(base)), patch('wordcard.ui.main_window.QMessageBox'):
+                    window.export()
+                pngs = sorted(base.glob('*/*.png'))
+                self.assertEqual(len(pngs), 3)
+                with Image.open(pngs[0]) as saved:
+                    self.assertEqual(saved.tobytes(), window.images[0].tobytes())
+                window.project_path = base / 'summary.wordcard'
+                self.assertTrue(window.save())
+                self.assertEqual(load_project(window.project_path).summary_model, 'test-model')
+                self.assertNotIn('test-only', window.project_path.read_text())
+                old_project, old_images = window.project, window.images
+                with self.assertRaises(ValueError):
+                    window.apply_summary('가' * 10000, 'new', 'new.hwp', 'test-model')
+                self.assertIs(window.project, old_project)
+                self.assertIs(window.images, old_images)
+                dialog.deleteLater()
+                window.dirty = False
+                window.close()
+                application.processEvents()
+
+    def test_summary_dialog_cancel_and_failure(self):
+        """요약 실패와 취소 후 늦은 응답이 현재 작업을 덮어쓰지 않는지 검증한다."""
+        from threading import Event
+        from PySide6.QtWidgets import QApplication
+        from wordcard.ui.main_window import MainWindow
+        from wordcard.ui.summary_dialog import SummaryDialog
+        application = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            with patch('wordcard.settings.data_dir', return_value=base), patch('wordcard.ui.main_window.data_dir', return_value=base):
+                window = MainWindow()
+                application.processEvents()
+                window.source.setPlainText('기존 제목\n\n기존 본문\n\n마무리')
+                window.generate()
+                old_project, old_images = window.project, window.images
+                dialog = SummaryDialog(window)
+                dialog.sermon.setPlainText('새 설교 전문')
+                with patch('wordcard.ui.summary_dialog.openai_config', return_value=('test-only', 'test-model')), patch('wordcard.ui.summary_dialog.ask', return_value=True), patch('wordcard.ui.summary_dialog.summarize', side_effect=ValueError('요약 실패')):
+                    dialog.start_summary()
+                    dialog.worker.wait(3000)
+                    application.processEvents()
+                self.assertIsNone(dialog.summary)
+                self.assertIn('요약 실패', dialog.status.text())
+                self.assertTrue(dialog.submit.isEnabled())
+                release = Event()
+                def delayed(progress):
+                    """취소 이후에도 성공 값을 보내는 작업자를 재현한다."""
+                    release.wait(3)
+                    return '새 제목\n\n새 본문\n\n새 마무리'
+                dialog.run_task(delayed, dialog.summarized)
+                dialog.reject()
+                release.set()
+                dialog.worker.wait(3000)
+                application.processEvents()
+                self.assertTrue(dialog.cancel.is_set())
+                self.assertIsNone(dialog.summary)
+                self.assertEqual(dialog.result(), 0)
+                self.assertIs(window.project, old_project)
+                self.assertIs(window.images, old_images)
+                dialog.run_task(delayed, dialog.summarized)
+                dialog.worker.wait(3000)
+                dialog.reject()  # 완료 신호가 UI에 도착하기 직전의 취소도 결과를 폐기한다.
+                application.processEvents()
+                self.assertIsNone(dialog.summary)
+                self.assertEqual(dialog.result(), 0)
+                dialog.deleteLater()
+                window.dirty = False
+                window.close()
+                application.processEvents()
+
 
 if __name__ == '__main__':
     unittest.main()

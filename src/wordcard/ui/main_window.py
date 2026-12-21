@@ -19,6 +19,7 @@ from ..uploader import days_remaining, expiry_date, refresh
 from .common import Worker, ask, button, error, pixmap
 from .settings_dialog import SettingsDialog
 from .upload_dialog import UploadDialog
+from .summary_dialog import SummaryDialog
 
 
 class MainWindow(QMainWindow):
@@ -67,6 +68,7 @@ class MainWindow(QMainWindow):
         left = QWidget()
         left_layout = QVBoxLayout(left)
         left_layout.addWidget(QLabel("① 설교 요약 또는 성경 구절 입력"))
+        button("HWP 불러오기·설교 요약", self.summarize_sermon, left_layout)
         self.source = QPlainTextEdit()
         self.source.setPlaceholderText("첫 줄에 제목을 입력하세요.\n둘째 줄에는 날짜와 설교자를 적으세요.\n\n빈 줄로 문단을 나누면 카드가 나뉩니다.")
         self.source.setAccessibleName("전체 입력 글")
@@ -152,6 +154,46 @@ class MainWindow(QMainWindow):
         self.autosave_timer.start()
         self.update_status()
         QTimer.singleShot(0, self.startup)
+
+    def summarize_sermon(self):
+        """전문 확인과 요약 창을 열고 성공한 요약을 기존 카드 생성 흐름에 적용한다."""
+        self.generate_timer.stop()
+        if not self.flush_edit():
+            return
+        dialog = SummaryDialog(self)
+        accepted = dialog.exec()
+        if accepted and dialog.summary:
+            try:
+                self.apply_summary(dialog.summary, dialog.sermon.toPlainText(), dialog.filename, dialog.model)
+            except Exception as exc:
+                error(self, exc)
+        else:
+            text = dialog.sermon.toPlainText()
+            if len(text) <= 100000 and (text != self.project.sermon_text or dialog.filename != self.project.sermon_filename):
+                self.project.sermon_text = text
+                self.project.sermon_filename = dialog.filename
+                self.dirty = True
+        dialog.deleteLater()
+
+    def apply_summary(self, summary, sermon, filename, model):
+        """모든 카드가 만들어진 뒤 요약을 반영하고 실패하면 기존 작업을 보존한다."""
+        cards = paginate(parse(summary, self.settings.ending), self.current_template())
+        images = self.render_cards(cards)
+        self.generate_timer.stop()
+        self.edit_timer.stop()
+        self.project = replace(self.project, source=summary, cards=cards,
+                               sermon_text=sermon, sermon_filename=filename, summary_model=model)
+        self.loading = True
+        self.source.setPlainText(summary)
+        self.loading = False
+        self.images = images
+        self.index = 0
+        self.dirty = True
+        self.rebuild_thumbnails()
+        self.select(0)
+        self.warn_count(True)
+        if len(images) <= 10:
+            self.status.setText("요약 카드가 준비되었습니다. 내용과 인용을 검토한 뒤 PNG 저장 또는 인스타 게시를 선택해 주세요.")
 
     def startup(self):
         """이전 임시 작업과 불확실한 게시를 안내하고 필요한 토큰 갱신을 시작한다."""
@@ -431,7 +473,7 @@ class MainWindow(QMainWindow):
 
     def autosave(self):
         """현재 작업을 복구용 파일에 저장하고 저장 실패를 상태 표시줄로 알린다."""
-        if not self.project.source and not self.project.cards:
+        if not self.project.source and not self.project.cards and not self.project.sermon_text:
             return
         try:
             if not self.flush_edit():
